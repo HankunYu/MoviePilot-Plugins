@@ -33,7 +33,7 @@ class Danmu(_PluginBase):
     # 主题色
     plugin_color = "#3B5E8E"
     # 插件版本
-    plugin_version = "1.12.0"
+    plugin_version = "1.13.0"
     # 插件作者
     plugin_author = "hankun"
     # 作者主页
@@ -44,6 +44,9 @@ class Danmu(_PluginBase):
     plugin_order = 1
     # 可使用的用户级别
     auth_level = 1
+
+    # 当作视频文件刮削的扩展名
+    _VIDEO_EXTENSIONS = ('.mp4', '.mkv')
 
     # 私有属性
     _enabled = False
@@ -428,13 +431,34 @@ class Danmu(_PluginBase):
             return self._normalize_path(os.path.dirname(file_path))
         return None
     
-    def _is_supported_file(self, file_path: str) -> bool:
-        """检查文件是否支持处理"""
-        if file_path.endswith(('.mp4', '.mkv')):
-            return True
-        elif file_path.endswith('.strm'):
-            return self._enable_strm
-        return False
+    def _file_unit(self, file_path: str) -> Optional[generator.MediaUnit]:
+        """
+        按扩展名判断文件是否在支持范围内，不读盘（目录扫描里逐文件调用）
+        :return: 媒体单元；不支持的格式返回None
+        """
+        if file_path.endswith(self._VIDEO_EXTENSIONS):
+            return generator.VideoFile(file_path)
+        if generator.StrmFile.matches(file_path):
+            return generator.StrmFile(file_path) if self._enable_strm else None
+        return None
+
+    def _resolve_unit(self, path: Optional[str]) -> Optional[generator.MediaUnit]:
+        """
+        把任意路径解析成本插件支持的媒体单元。
+        原盘内部的路径归到盘目录上，所以返回单元的 path 才是状态库等处该用的键。
+        :return: 媒体单元；不支持的格式、普通目录返回None
+        """
+        if not path:
+            return None
+        disc_root = generator.BlurayDisc.root_of(path)
+        if disc_root:
+            return generator.BlurayDisc(disc_root)
+        unit = self._file_unit(path)
+        if unit:
+            return unit
+        if generator.BlurayDisc.is_disc(path):
+            return generator.BlurayDisc(path)
+        return None
     
     @staticmethod
     def _clamp_max_threads(value: Any) -> int:
@@ -723,10 +747,14 @@ class Danmu(_PluginBase):
     def generate_danmu(self, file_path: str, force: bool = False) -> generator.DanmuResult:
         """
         生成弹幕文件（同一文件同时只允许一个刮削，防止并发写坏弹幕文件）
-        :param file_path: 视频文件路径
+        :param file_path: 媒体路径（视频文件，或原盘目录及其内部任意路径）
         :param force: 用户显式要求重新生成，跳过刷新时的新鲜度与「明显变多」判断
         :return: 刮削结果分类
         """
+        unit = self._resolve_unit(file_path)
+        if unit:
+            # 原盘内部的路径在这里收敛到盘目录，之后的状态与产物都只认这一个键
+            file_path = unit.path
         norm = self._normalize_path(file_path) or file_path
         with self._inflight_lock:
             if norm in self._inflight_files:
@@ -734,7 +762,7 @@ class Danmu(_PluginBase):
                 return generator.DanmuResult("failed", message="文件正在刮削中，跳过重复请求")
             self._inflight_files.add(norm)
         try:
-            return self._generate_danmu_impl(file_path, force)
+            return self._generate_danmu_impl(file_path, unit, force)
         finally:
             with self._inflight_lock:
                 self._inflight_files.discard(norm)
@@ -757,7 +785,29 @@ class Danmu(_PluginBase):
             logger.warning(f"集号无法解析: {episode!r}")
             return None
 
-    def _generate_danmu_impl(self, file_path: str, force: bool = False) -> generator.DanmuResult:
+    def _is_series_disc(self, unit: generator.MediaUnit, meta: Any, media_info: Any) -> bool:
+        """
+        只对应一部作品的单元（原盘）是否其实是剧集。
+        除了识别结果，还要看上级目录：剧集原盘整理后是「Season 1/Disc 1」，
+        盘目录自己的名字里没有任何剧集信息，单看它会被当成一部不相干的电影。
+        """
+        if not unit.single_title_only:
+            return False
+        if media_info and media_info.type == MediaType.TV:
+            return True
+        if getattr(meta, "type", None) == MediaType.TV:
+            return True
+        parent_name = os.path.basename(os.path.dirname(unit.path))
+        if not parent_name:
+            return False
+        try:
+            return getattr(MetaInfo(parent_name), "begin_season", None) is not None
+        except Exception as e:
+            logger.debug(f"解析上级目录失败: {parent_name}: {e}")
+            return False
+
+    def _generate_danmu_impl(self, file_path: str, unit: Optional[generator.MediaUnit],
+                             force: bool = False) -> generator.DanmuResult:
         """
         定位 → 拉取 → 决定是否覆盖现有 .ass → 写文件 → 记状态。
         除限流与无法判定外，任何出口都会落状态库，保证重试任务看得见这个文件。
@@ -768,7 +818,10 @@ class Danmu(_PluginBase):
         release_date = entry.get("release_date")
         air_date = entry.get("air_date")
         try:
-            meta = MetaInfo(file_path)
+            if unit is None:
+                raise generator.DanmuUnresolvable(f"不是支持的媒体，无法刮削: {file_path}")
+            meta = MetaInfo(unit.recognize_name)
+            media_info = None
             tmdb_id = None
             episode = None
             season = None
@@ -797,6 +850,12 @@ class Danmu(_PluginBase):
                 cache_ttl = None
 
             manual_comment_id = self._resolve_manual_comment_id(file_path, episode)
+            if not manual_comment_id and self._is_series_disc(unit, meta, media_info):
+                # 手动匹配是用户的明确指定，所以排在这条判断之前
+                raise generator.DanmuUnresolvable(
+                    f"剧集原盘暂不支持（一张盘多集，无法对应到具体一集），"
+                    f"可先转成 MKV 再刮削: {file_path}"
+                )
             if not manual_comment_id:
                 # 整季查询排在 /match 之前：命中缓存时定位一集是零请求，
                 # 且「这一集在不在列表里」本身就是确定性答案，不必再问服务端。
@@ -810,7 +869,7 @@ class Danmu(_PluginBase):
                     return absent
 
             fetch = generator.fetch_danmu(
-                file_path,
+                unit,
                 self._useTmdbID,
                 tmdb_id,
                 episode,
@@ -818,6 +877,15 @@ class Danmu(_PluginBase):
                 manual_comment_id=manual_comment_id,
                 tmdb_id_type=tmdb_id_type,
             )
+            matched_by = None
+            if fetch.outcome == "absent" and tmdb_id_type == 1 and media_info:
+                # 权威的几条路都没找到这部电影，最后按标题和上映日期认一次
+                title_comment_id = self._locate_via_title(tmdb_id, media_info, release_date)
+                if title_comment_id:
+                    matched_by = "title"
+                    fetch = generator.fetch_danmu(
+                        unit, cache_ttl=cache_ttl, manual_comment_id=title_comment_id)
+
             if not fetch.is_ok:
                 # empty（已收录暂无弹幕）、absent、failed 都留待复查
                 logger.info(f"{fetch.message} - {file_path}")
@@ -828,11 +896,11 @@ class Danmu(_PluginBase):
 
             # 刷新拿到的是中转服务器的旧缓存时，这一档刷新不算数，等下一轮再取
             fresh = not refreshing or self._is_fresh(fetch.updated_at, entry)
-            write, reason = self._write_decision(file_path, entry, fetch, refreshing, fresh, force)
-            ass_file = os.path.splitext(file_path)[0] + '.danmu.ass'
+            ass_file = unit.danmu_file
+            write, reason = self._write_decision(ass_file, entry, fetch, refreshing, fresh, force)
             if write:
                 generator.write_danmu(
-                    file_path,
+                    unit,
                     fetch.comments,
                     self._width,
                     self._height,
@@ -857,6 +925,7 @@ class Danmu(_PluginBase):
                 danmu_count=fetch.server_count,
                 written=write,
                 data_as_of=fetch.updated_at.isoformat(timespec="seconds") if fetch.updated_at else None,
+                matched_by=matched_by,
             )
             self._record_scrape_state(file_path, result, release_date, air_date, refresh_consumed=fresh)
             return result
@@ -922,14 +991,14 @@ class Danmu(_PluginBase):
             return True
         return False
 
-    def _write_decision(self, file_path: str, entry: Dict[str, Any], fetch: "generator.DanmuFetch",
+    def _write_decision(self, ass_file: str, entry: Dict[str, Any], fetch: "generator.DanmuFetch",
                         refreshing: bool, fresh: bool, force: bool) -> Tuple[bool, str]:
         """
         决定要不要用这次拉到的弹幕覆盖 .ass。
         服务端弹幕会被删减（实测有一集从 640 条变成 393 条），无条件覆盖可能比原来还差。
+        :param ass_file: 该媒体的弹幕文件路径
         :return: (是否写文件, 原因)
         """
-        ass_file = os.path.splitext(file_path)[0] + '.danmu.ass'
         if force:
             return True, "手动重新生成"
         if not os.path.exists(ass_file):
@@ -1182,6 +1251,7 @@ class Danmu(_PluginBase):
         now_iso = now.isoformat(timespec="seconds")
         entry["verdict"] = "ok"
         entry["comment_id"] = result.comment_id or entry.get("comment_id")
+        entry["matched_by"] = result.matched_by
         entry["server_count"] = result.danmu_count
         entry["last_success"] = now_iso
         entry["first_success"] = entry.get("first_success") or now_iso
@@ -1425,6 +1495,58 @@ class Danmu(_PluginBase):
         )
         return None
 
+    def _locate_via_title(self, tmdb_id: Any, media_info: Any,
+                          release_date: Optional[str]) -> Optional[str]:
+        """
+        电影在 TMDB 映射里查不到时，按标题和上映日期再认一次。
+        结论记在该作品的系列级缓存条目上，和「无收录」同寿命：缓存到期重查
+        整季时一并作废，所以每部电影每个周期最多搜一轮。
+        :return: 弹幕ID；无法确认时返回None
+        :raises DanmuThrottled: 被限流
+        """
+        if tmdb_id is None:
+            return None
+        key = self._series_key(tmdb_id, 1)
+        with self._state_lock:
+            cached = self._series_cache.get(key)
+            # 只接在「整季查询确认查不到」之后；整季查询没问出结果时，
+            # 这里的结论没有地方记，会变成每轮都搜
+            if not cached or cached.get("status") != "absent":
+                return None
+            title_match = cached.get("title_match")
+
+        if title_match is None:
+            titles = list(dict.fromkeys(
+                t for t in (getattr(media_info, "title", None),
+                            getattr(media_info, "original_title", None)) if t
+            ))
+            if not titles:
+                return None
+            lookup = generator.DanmuAPI.locate_movie_by_title(titles, release_date)
+            if lookup.status == "unknown":
+                return None
+            anime = lookup.anime or {}
+            title_match = {
+                "anime_id": anime.get("animeId"),
+                "anime_title": anime.get("animeTitle"),
+            }
+            with self._state_lock:
+                current = self._series_cache.get(key)
+                if current is not None:
+                    current["title_match"] = title_match
+            self._flush_series_cache()
+            if lookup.status == "matched":
+                logger.info(
+                    f"TMDB 映射中没有该电影（tmdb={tmdb_id}），按标题与上映日期匹配到: "
+                    f"{title_match['anime_title']}（animeId={title_match['anime_id']}）"
+                )
+            else:
+                logger.info(f"按标题也未能确认该电影（tmdb={tmdb_id}）: {' / '.join(titles)}")
+
+        if title_match.get("anime_id") is None:
+            return None
+        return generator.DanmuAPI._compose_comment_id(title_match["anime_id"], None)
+
     def _forget_scrape_state(self, file_path: str) -> bool:
         """删除某个文件的刮削状态（文件已不存在、或确认无需再复查）"""
         norm = self._normalize_path(file_path) or file_path
@@ -1457,17 +1579,21 @@ class Danmu(_PluginBase):
 
     def _collect_media_files(self, path: str) -> List[str]:
         """
-        收集路径下所有支持的媒体文件（目录则递归）
+        收集路径下所有支持的媒体（目录则递归），返回各媒体单元的路径
         """
+        unit = self._resolve_unit(path)
+        if unit:
+            return [unit.path]
         collected = []
-        if os.path.isfile(path):
-            if self._is_supported_file(path):
-                collected.append(path)
-            return collected
-        for root, _, files in os.walk(path):
+        for root, dirs, files in os.walk(path):
+            if generator.BlurayDisc.MARKER in dirs:
+                # 整张原盘是一个单元，盘内的 m2ts 不是一个个独立的视频
+                collected.append(root)
+                dirs[:] = []
+                continue
             for file in files:
                 file_path = os.path.join(root, file)
-                if self._is_supported_file(file_path):
+                if self._file_unit(file_path):
                     collected.append(file_path)
         return collected
 
@@ -1722,23 +1848,27 @@ class Danmu(_PluginBase):
 
         try:
             raw_data = __to_dict(event.event_data)
-            target_file = raw_data.get("transferinfo", {}).get("file_list_new", [None])[0]
-            
-            if not target_file:
-                logger.warning("未找到目标文件")
+            new_files = raw_data.get("transferinfo", {}).get("file_list_new") or []
+            # 一次整理可能带出多个路径：原盘给的是盘内逐个文件，它们都归到同一个单元上
+            targets = list(dict.fromkeys(
+                unit.path for unit in map(self._resolve_unit, new_files) if unit
+            ))
+            if not targets:
+                logger.debug(f"整理结果中没有支持的媒体，跳过弹幕生成: {new_files[:1]}")
                 return
 
-            logger.info(f"开始生成弹幕文件：{target_file}")
-            # 先登记再起线程：线程在写状态前出错、或进程重启，到点后重试任务会接手
-            self._mark_pending(target_file)
-            # 用 _scrape_file 而非 generate_danmu：限流会抛异常，
-            # 裸线程里会变成一条无人处理的堆栈
-            thread = threading.Thread(
-                target=self._scrape_file,
-                args=(target_file,),
-                daemon=True
-            )
-            thread.start()
+            for target_file in targets:
+                logger.info(f"开始生成弹幕文件：{target_file}")
+                # 先登记再起线程：线程在写状态前出错、或进程重启，到点后重试任务会接手
+                self._mark_pending(target_file)
+                # 用 _scrape_file 而非 generate_danmu：限流会抛异常，
+                # 裸线程里会变成一条无人处理的堆栈
+                thread = threading.Thread(
+                    target=self._scrape_file,
+                    args=(target_file,),
+                    daemon=True
+                )
+                thread.start()
         except Exception as e:
             logger.error(f"处理传输完成事件失败: {e}")
 
@@ -1875,7 +2005,9 @@ class Danmu(_PluginBase):
             "is_root": is_root,
             "children": []
         }
-        if os.path.isdir(path):
+        # 原盘虽然是目录，但在这里是一个媒体条目，不是可以点进去的文件夹
+        unit = self._resolve_unit(path)
+        if unit is None and os.path.isdir(path):
             manual_dir_match = self._get_manual_match(path, check_legacy=False)
             result["manual_match"] = manual_dir_match
             result["manual_scope"] = manual_dir_match.get("scope") if manual_dir_match else None
@@ -1892,16 +2024,15 @@ class Danmu(_PluginBase):
             result["directory_path"] = os.path.dirname(path)
 
         try:
-            # 如果是文件，直接返回文件信息
-            if os.path.isfile(path):
-                logger.debug(f"{path} 是文件")
-                if self._is_supported_file(path):
-                    logger.debug(f"{path} 是媒体文件")
+            # 如果是单个媒体（文件或原盘），直接返回它的信息
+            if unit or os.path.isfile(path):
+                logger.debug(f"{path} 不是可浏览的目录")
+                if unit:
+                    logger.debug(f"{path} 是{unit.label}")
                     result["type"] = "media"
                     result["manual_match"] = self._get_manual_match(os.path.dirname(path), check_legacy=False)
                     # 检查是否存在对应的弹幕文件
-                    ass_file = f"{os.path.splitext(path)[0]}.danmu.ass"
-                    result["danmu_count"] = self._count_danmu_lines_cached(ass_file)
+                    result["danmu_count"] = self._count_danmu_lines_cached(unit.danmu_file)
                     result["scrape_state"] = self._state_summary(path)
                 return result
 
@@ -1923,17 +2054,23 @@ class Danmu(_PluginBase):
                 result["error"] = f"列出目录内容失败: {str(e)}"
                 return result
 
-            # 先处理目录，再处理文件
+            # 先处理目录，再处理媒体
             entry_map = {e.name: e for e in entries}
             directories = []
-            files = []
+            # (条目, 媒体单元)；原盘目录和视频文件一样是媒体条目
+            media = []
 
             for entry in entries:
                 try:
                     if entry.is_dir():
-                        directories.append(entry)
-                    elif entry.is_file() and self._is_supported_file(entry.path):
-                        files.append(entry)
+                        if generator.BlurayDisc.is_disc(entry.path):
+                            media.append((entry, generator.BlurayDisc(entry.path)))
+                        else:
+                            directories.append(entry)
+                    elif entry.is_file():
+                        file_unit = self._file_unit(entry.path)
+                        if file_unit:
+                            media.append((entry, file_unit))
                 except OSError:
                     continue
 
@@ -1955,8 +2092,8 @@ class Danmu(_PluginBase):
                 child["directory_path"] = entry.path
                 result["children"].append(child)
 
-            # 添加媒体文件到结果
-            for entry in sorted(files, key=lambda e: e.name):
+            # 添加媒体到结果
+            for entry, entry_unit in sorted(media, key=lambda m: m[0].name):
                 child = {
                     "name": entry.name,
                     "path": entry.path,
@@ -1971,20 +2108,24 @@ class Danmu(_PluginBase):
                     child["manual_match"] = current_dir_manual
                     child["manual_scope"] = current_dir_scope
                 child["directory_path"] = path
-                # 弹幕文件与媒体同目录，用本次scandir结果判断存在性，避免逐文件stat
-                ass_name = f"{os.path.splitext(entry.name)[0]}.danmu.ass"
-                ass_entry = entry_map.get(ass_name)
-                if ass_entry is not None:
-                    try:
-                        child["danmu_count"] = self._count_danmu_lines_cached(ass_entry.path, ass_entry.stat())
-                    except OSError:
+                ass_file = entry_unit.danmu_file
+                if os.path.dirname(ass_file) == path:
+                    # 弹幕文件与媒体同目录，用本次scandir结果判断存在性，避免逐文件stat
+                    ass_entry = entry_map.get(os.path.basename(ass_file))
+                    if ass_entry is not None:
+                        try:
+                            child["danmu_count"] = self._count_danmu_lines_cached(ass_entry.path, ass_entry.stat())
+                        except OSError:
+                            child["danmu_count"] = 0
+                    else:
                         child["danmu_count"] = 0
                 else:
-                    child["danmu_count"] = 0
+                    # 原盘的弹幕文件在盘目录里，不在本次scandir的结果中
+                    child["danmu_count"] = self._count_danmu_lines_cached(ass_file)
                 child["scrape_state"] = self._state_summary(entry.path)
                 result["children"].append(child)
 
-            logger.debug(f"目录 {path} 扫描完成，发现 {len(files)} 个媒体文件，{len(directories)} 个子目录")
+            logger.debug(f"目录 {path} 扫描完成，发现 {len(media)} 个媒体，{len(directories)} 个子目录")
             return result
         except Exception as e:
             logger.error(f"扫描路径失败: {path}, 错误: {e}")
@@ -2008,12 +2149,14 @@ class Danmu(_PluginBase):
         if not os.path.exists(file_path):
             return schemas.Response(success=False, message="文件不存在")
 
-        if not self._is_supported_file(file_path):
-            if file_path.endswith('.strm') and not self._enable_strm:
+        unit = self._resolve_unit(file_path)
+        if not unit:
+            if generator.StrmFile.matches(file_path) and not self._enable_strm:
                 return schemas.Response(success=False, message=".strm文件刮削功能未启用")
             else:
                 return schemas.Response(success=False, message="不支持的文件格式")
-            
+        file_path = unit.path
+
         try:
             # 用户在界面上点了生成，就按用户的意思重新生成，不做「明显变多才覆盖」的判断
             result = self.generate_danmu(file_path, force=True)

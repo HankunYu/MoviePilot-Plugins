@@ -8,8 +8,9 @@ import json
 import shutil
 import threading
 import time
-from datetime import datetime
-from typing import Optional, Dict, List, Tuple, Any
+from datetime import date, datetime
+from typing import Optional, Dict, List, Tuple, Any, Union
+from pathlib import PurePath
 from dataclasses import dataclass, field
 from app.log import logger
 
@@ -80,10 +81,22 @@ class DanmuResult:
     written: bool = False
     # 这份弹幕数据从弹弹play 拉取的时间（ISO 8601，带时区），中转服务器没给时为 None
     data_as_of: Optional[str] = None
+    # 弹幕ID不是来自权威映射（手动/TMDB/哈希）时，记下是靠什么推断的，配错了查得到
+    matched_by: Optional[str] = None
 
     @property
     def is_ok(self) -> bool:
         return self.outcome == "ok"
+
+
+@dataclass
+class TitleLookup:
+    """
+    按标题找电影的结局。status: matched / none / unknown
+    none 是「搜过了，没有能确认的」，可以缓存；unknown 是请求没成功，什么都不能推断。
+    """
+    status: str
+    anime: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -189,38 +202,149 @@ class VideoInfo:
     video_duration: int
     match_mode: str = "hashAndFileName"
 
-class StrmProcessor:
+class MediaUnit:
+    """
+    一个「会得到一份弹幕」的媒体单元。
+
+    插件其余部分只认 path：状态库、手动匹配、界面都以它为键。
+    这个类回答的是「同一个 path 在磁盘上长什么样」——拿什么名字去识别、
+    弹幕写到哪、能不能算哈希、能不能抽内嵌字幕。此前这些答案散落在各处的
+    splitext 和 is_strm_file 判断里，每多一种形态就要逐处补一遍。
+    """
+    # 用于日志与提示的称呼
+    label = "媒体"
+    # 能否读取本地视频数据做哈希匹配；不能时只剩手动匹配与 TMDB 两条路
+    can_hash_match = False
+    # 能否用 ffmpeg 抽出文本内嵌字幕
+    can_extract_subtitles = False
+    # 一个单元只对应一部作品（没有集的概念），识别成剧集时无法定位到具体一集
+    single_title_only = False
+
+    def __init__(self, path: str):
+        self.path = path
+
+    @property
+    def recognize_name(self) -> str:
+        """交给媒体识别的名字"""
+        return self.path
+
+    @property
+    def output_dir(self) -> str:
+        """弹幕与外挂字幕所在目录"""
+        return os.path.dirname(self.path)
+
+    @property
+    def output_stem(self) -> str:
+        """弹幕与外挂字幕的文件名主干，播放器按它把字幕认到视频上"""
+        return os.path.splitext(os.path.basename(self.path))[0]
+
+    @property
+    def danmu_file(self) -> str:
+        return os.path.join(self.output_dir, self.output_stem + '.danmu.ass')
+
+
+class VideoFile(MediaUnit):
+    """本地视频文件"""
+    label = "视频文件"
+    can_hash_match = True
+    can_extract_subtitles = True
+
+
+class StrmFile(MediaUnit):
+    """.strm 流媒体文件：只有一个 URL，没有本地视频数据"""
+    label = ".strm文件"
+
     @staticmethod
-    def is_strm_file(file_path: str) -> bool:
-        """检查是否为.strm文件"""
-        return file_path.lower().endswith('.strm')
-    
-    @staticmethod
-    def get_strm_url(file_path: str) -> Optional[str]:
-        """读取.strm文件获取流媒体URL"""
-        try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                url = f.read().strip()
-                logger.info(f"从.strm文件读取到URL: {url}")
-                return url if url else None
-        except Exception as e:
-            logger.error(f"读取.strm文件失败: {e}")
-            return None
-    
-    @staticmethod
-    def create_fake_video_info(file_path: str) -> VideoInfo:
-        """为.strm文件创建虚拟的VideoInfo对象，用于TMDB匹配"""
-        file_name = os.path.basename(file_path)
-        # 使用文件名作为hash（确保唯一性）
-        fake_hash = hashlib.md5(file_name.encode()).hexdigest()
-        
-        return VideoInfo(
-            file_name=file_name,
-            file_hash=fake_hash,
-            file_size=0,  # .strm文件大小通常很小，设为0
-            video_duration=0,  # 无法获取时长，设为0
-            match_mode="hashAndFileName"
-        )
+    def matches(path: str) -> bool:
+        return path.lower().endswith('.strm')
+
+
+class BlurayDisc(MediaUnit):
+    """
+    蓝光原盘：整个盘目录（含 BDMV/ 的那一层）是一个单元。
+
+    盘内的 m2ts 按片段编号，与「哪一部、哪一集」无关，弹弹play 也不会收录它们的
+    哈希，所以身份只能来自盘目录的名字。播放器同样把盘目录当作一个条目，
+    外挂字幕要放在盘目录里并以盘目录命名。
+    一张盘多集的对应关系在 PLAYLIST/*.mpls 里，目前不解析，因此只支持电影。
+    """
+    label = "电影原盘"
+    single_title_only = True
+
+    MARKER = "BDMV"
+    # BDMV/ 下的固定结构，用来确认路径里的 BDMV 确实是盘结构而不是恰好同名的目录
+    _INNER_DIRS = frozenset(
+        ("STREAM", "PLAYLIST", "CLIPINF", "BACKUP", "META", "AUXDATA", "BDJO", "JAR")
+    )
+
+    def __init__(self, path: str):
+        super().__init__(path.rstrip('/\\') or path)
+
+    @property
+    def recognize_name(self) -> str:
+        return os.path.basename(self.path)
+
+    @property
+    def output_dir(self) -> str:
+        return self.path
+
+    @property
+    def output_stem(self) -> str:
+        return os.path.basename(self.path)
+
+    @classmethod
+    def is_disc(cls, directory: str) -> bool:
+        """目录是否为原盘根目录"""
+        return os.path.isdir(os.path.join(directory, cls.MARKER))
+
+    @classmethod
+    def root_of(cls, path: str) -> Optional[str]:
+        """
+        由盘内任意路径反推盘根目录，纯字符串判断、不读盘。
+        整理完成事件给的是盘内逐个文件，要靠它归到同一张盘上。
+        :return: 盘根目录；路径不在原盘内部时返回None
+        """
+        parts = PurePath(path).parts
+        for i in range(len(parts) - 1, 0, -1):
+            if parts[i] != cls.MARKER:
+                continue
+            inner = parts[i + 1] if i + 1 < len(parts) else None
+            if inner is None or inner.upper() in cls._INNER_DIRS or inner.lower().endswith('.bdmv'):
+                return str(PurePath(*parts[:i]))
+        return None
+
+
+def resolve_media_unit(path: Optional[str]) -> Optional[MediaUnit]:
+    """
+    把路径解析成媒体单元。
+    这里不按扩展名筛选视频——支持哪些格式是调用方的策略，不是磁盘形态的一部分。
+    :return: 媒体单元；普通目录（不是原盘）没有对应的单元，返回None
+    """
+    if not path:
+        return None
+    disc_root = BlurayDisc.root_of(path)
+    if disc_root:
+        return BlurayDisc(disc_root)
+    if StrmFile.matches(path):
+        return StrmFile(path)
+    if os.path.isdir(path):
+        return BlurayDisc(path) if BlurayDisc.is_disc(path) else None
+    return VideoFile(path)
+
+
+def _as_media_unit(media: Union[str, MediaUnit]) -> MediaUnit:
+    """
+    模块级入口同时接受路径和已解析的单元：插件带着自己的格式策略先解析好，
+    命令行工具只有路径。
+    :raises DanmuUnresolvable: 路径不对应任何媒体单元
+    """
+    if isinstance(media, MediaUnit):
+        return media
+    unit = resolve_media_unit(media)
+    if unit is None:
+        raise DanmuUnresolvable(f"不是可刮削的媒体: {media}")
+    return unit
+
 
 class DanmuAPI:
     BASE_URL = 'https://dandanapi.hankun.online/api/v1'
@@ -745,39 +869,34 @@ class DanmuAPI:
             return None
 
     @staticmethod
-    def get_comment_id(file_path: str, use_tmdb_id: bool = False, tmdb_id: Optional[int] = None,
+    def get_comment_id(unit: MediaUnit, use_tmdb_id: bool = False, tmdb_id: Optional[int] = None,
                        episode: Optional[int] = None, tmdb_id_type: int = 0) -> Optional[str]:
         """
         获取弹幕ID。
         注意这一层没有缓存参数：服务端的 /match 与 /search/tmdb 都不接受 TTL，
         ID 层的缓存应当做在客户端（本地刮削状态库）。
-        :param file_path: 视频文件路径
+        :param unit: 媒体单元
         :param use_tmdb_id: 是否使用TMDB ID
         :param tmdb_id: TMDB ID
         :param episode: 集数
         :param tmdb_id_type: TMDB ID类型，0=电视剧，1=电影
         :return: 弹幕ID
         """
+        file_path = unit.path
         try:
             # 手动匹配（含目录级）由插件层统一解析后经 manual_comment_id 传入，
             # 这里只负责向服务端查询，不再自己读盘
 
-            # 检查是否为.strm文件
-            if StrmProcessor.is_strm_file(file_path):
-                logger.info(f"检测到.strm文件: {file_path}")
-                # 读取.strm文件内容
-                strm_url = StrmProcessor.get_strm_url(file_path)
-                if strm_url:
-                    logger.info(f"STRM文件指向: {strm_url}")
-
-                # .strm 文件没有本地视频数据，无法走 hash 匹配，只能靠 TMDB ID
+            # 没有可读的本地视频数据（.strm、原盘）就走不了 hash 匹配，只能靠 TMDB ID
+            if not unit.can_hash_match:
                 if tmdb_id is None:
                     # 零请求就能得出的结论：条件不变，重试多少次都是同样结果
                     raise DanmuUnresolvable(
-                        f".strm文件缺少TMDB ID，无法匹配弹幕（请检查媒体识别或开启「使用TMDB ID」）: {file_path}"
+                        f"{unit.label}缺少TMDB ID，无法匹配弹幕"
+                        f"（请检查媒体识别或开启「使用TMDB ID」，也可以手动匹配）: {file_path}"
                     )
 
-                logger.info(f"为.strm文件使用TMDB ID匹配: {tmdb_id}")
+                logger.info(f"为{unit.label}使用TMDB ID匹配: {tmdb_id}")
                 return DanmuAPI.search_by_tmdb_id(tmdb_id, episode, tmdb_id_type)
 
             # 普通视频文件的处理逻辑。
@@ -880,6 +999,68 @@ class DanmuAPI:
             logger.error(f"搜索弹弹失败，HTTP {response.status_code}: {response.text}")
             raise RuntimeError(f"搜索失败: HTTP {response.status_code}")
         return response.json()
+
+    # 弹弹play 的作品类型里明确是连续剧的几种，标题兜底绝不选它们
+    _SERIES_TYPES = frozenset(("tvseries", "tmdbtv", "jpdrama"))
+    _MOVIE_TYPES = frozenset(("movie", "jpmovie", "tmdbmovie"))
+
+    @staticmethod
+    def _parse_day(value: Any) -> Optional[date]:
+        """取日期部分（弹弹play 给 1995-04-15T00:00:00，TMDB 给 1995-04-15）"""
+        try:
+            return date.fromisoformat(str(value)[:10])
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def pick_movie_candidate(cls, animes: List[Dict[str, Any]],
+                             release_date: Optional[str]) -> Optional[Dict[str, Any]]:
+        """
+        从标题搜索结果里挑出这部电影。标题只负责找候选，确认靠上映日期：
+        同一个系列的剧场版标题彼此很像，但上映日期各不相同。
+          1. 上映日期一致（差1天以内，两边登记的时区可能不同）且只有一条
+          2. 否则，同一年的电影条目只有一条
+        多条符合时不猜——配错弹幕比没有弹幕更糟。
+        :return: 选中的条目；无法确认时返回None
+        """
+        target = cls._parse_day(release_date)
+        if not target:
+            return None
+        dated = [(anime, cls._parse_day(anime.get("startDate"))) for anime in animes or []]
+        same_day = [anime for anime, day in dated
+                    if day and abs((day - target).days) <= 1
+                    and anime.get("type") not in cls._SERIES_TYPES]
+        if same_day:
+            return same_day[0] if len(same_day) == 1 else None
+        same_year = [anime for anime, day in dated
+                     if day and day.year == target.year
+                     and anime.get("type") in cls._MOVIE_TYPES]
+        return same_year[0] if len(same_year) == 1 else None
+
+    @classmethod
+    def locate_movie_by_title(cls, titles: List[str], release_date: Optional[str]) -> TitleLookup:
+        """
+        TMDB 映射里没有这部电影时，按标题搜索、用上映日期确认。
+        弹弹play 的 TMDB 映射并不完整，有的电影明明收录了却没挂上 TMDB ID。
+        :param titles: 依次尝试的标题（如译名、原名），前一个没结果才试下一个
+        :raises DanmuThrottled: 被限流
+        """
+        if not cls._parse_day(release_date):
+            return TitleLookup("none")
+        failed = False
+        for title in titles:
+            try:
+                animes = cls.search_anime(title).get("animes") or []
+            except DanmuThrottled:
+                raise
+            except Exception as e:
+                logger.warning(f"按标题搜索失败: {title}: {e}")
+                failed = True
+                continue
+            picked = cls.pick_movie_candidate(animes, release_date)
+            if picked:
+                return TitleLookup("matched", picked)
+        return TitleLookup("unknown" if failed else "none")
 
     @staticmethod
     def _parse_cache_time(value: Optional[str]) -> Optional[datetime]:
@@ -1091,7 +1272,7 @@ class SubtitleProcessor:
         """
         try:
             # .strm文件无法直接获取视频分辨率，使用默认值
-            if StrmProcessor.is_strm_file(file_path):
+            if StrmFile.matches(file_path):
                 logger.info(f".strm文件使用默认分辨率: 1920x1080")
                 return 1920, 1080
             
@@ -1159,12 +1340,15 @@ class SubtitleProcessor:
         return not stem[len(video_stem)].isalnum()
 
     @staticmethod
-    def find_subtitle_file(file_path: str) -> Optional[str]:
-        video_dir = os.path.dirname(file_path)
-        video_stem = os.path.splitext(os.path.basename(file_path))[0]
+    def find_subtitle_file(unit: MediaUnit) -> Optional[str]:
+        video_dir = unit.output_dir
+        video_stem = unit.output_stem
         ass_candidates = []
         srt_candidates = []
-        for root, _, files in os.walk(video_dir):
+        for root, dirs, files in os.walk(video_dir):
+            # 原盘内部没有外挂字幕，不必把整张盘的目录走一遍
+            if BlurayDisc.MARKER in dirs:
+                dirs[:] = [d for d in dirs if d not in (BlurayDisc.MARKER, "CERTIFICATE")]
             for file in files:
                 # 跳过本插件产物（.danmu.ass 与 .withDanmu.ass）
                 if 'danmu' in file.lower():
@@ -1187,12 +1371,6 @@ class SubtitleProcessor:
         logger.info("没找到字幕文件")
         return None
     
-    @staticmethod
-    def can_extract_subtitles(file_path: str) -> bool:
-        """检查是否可以从文件中提取字幕"""
-        # .strm文件无法提取内嵌字幕
-        return not StrmProcessor.is_strm_file(file_path)
-
     @staticmethod
     def _convert_srt_timestamp_to_ass(srt_ts: str) -> str:
         """Convert SRT timestamp HH:MM:SS,mmm to ASS H:MM:SS.CC"""
@@ -1707,18 +1885,21 @@ def _prefer_bili_comments(comments: List[Dict], min_count: int) -> List[Dict]:
     return comments
 
 
-def fetch_danmu(file_path: str, use_tmdb_id: bool = False, tmdb_id: Optional[int] = None,
+def fetch_danmu(media: Union[str, MediaUnit], use_tmdb_id: bool = False, tmdb_id: Optional[int] = None,
                 episode: Optional[int] = None, cache_ttl: Optional[int] = None,
                 manual_comment_id: Optional[str] = None, tmdb_id_type: int = 0) -> DanmuFetch:
     """
     定位弹幕ID并拉取弹幕，不写文件。
+    :param media: 媒体路径，或已解析的媒体单元
     :param cache_ttl: 传给中转服务器的缓存有效期（分钟），见 DanmuAPI.get_comments
     :raises DanmuThrottled: 被限流
     :raises DanmuUnresolvable: 条件不变则结果不变，重试没有意义
     """
+    unit = _as_media_unit(media)
+    file_path = unit.path
     try:
         comment_id = manual_comment_id or DanmuAPI.get_comment_id(
-            file_path, use_tmdb_id, tmdb_id, episode, tmdb_id_type
+            unit, use_tmdb_id, tmdb_id, episode, tmdb_id_type
         )
         if not comment_id:
             # 问过了，弹弹play 没有这个内容。这不是失败，重试也不会变
@@ -1756,22 +1937,26 @@ def fetch_danmu(file_path: str, use_tmdb_id: bool = False, tmdb_id: Optional[int
         return DanmuFetch("failed", message=f"拉取弹幕失败: {str(e)}")
 
 
-def write_danmu(file_path: str, comments: List[Dict], width: int = 1920, height: int = 1080,
+def write_danmu(media: Union[str, MediaUnit], comments: List[Dict], width: int = 1920, height: int = 1080,
                 fontface: str = 'Arial', fontsize: float = 50, alpha: float = 0.8,
                 duration: float = 6, onlyFromBili: bool = False, screen_area: str = 'full',
                 min_danmu_count: int = 100) -> str:
     """
     把弹幕渲染成 .danmu.ass，并与字幕合并成 .withDanmu.ass。
+    :param media: 媒体路径，或已解析的媒体单元
     :param comments: fetch_danmu 拉到的全部来源弹幕
     :param min_danmu_count: 仅B站模式下，B站弹幕少于此数则回退全部来源
     :return: 弹幕文件路径
     :raises Exception: 写文件失败，由调用方记为失败
     """
+    unit = _as_media_unit(media)
+    file_path = unit.path
+
     # 优先B站弹幕（不足则回退全部来源）
     if onlyFromBili:
         comments = _prefer_bili_comments(comments, min_danmu_count)
 
-    output_file = os.path.splitext(file_path)[0] + '.danmu.ass'
+    output_file = unit.danmu_file
 
     DanmuConverter.convert_comments_to_ass(
         comments, output_file,
@@ -1785,19 +1970,18 @@ def write_danmu(file_path: str, comments: List[Dict], width: int = 1920, height:
     )
 
     # 处理字幕合并
-    sub2 = SubtitleProcessor.find_subtitle_file(file_path)
+    sub2 = SubtitleProcessor.find_subtitle_file(unit)
 
-    # 只有非.strm文件才尝试提取内嵌字幕
-    if not sub2 and SubtitleProcessor.can_extract_subtitles(file_path):
+    # 只有带本地视频数据的单元才可能抽出内嵌字幕
+    if not sub2 and unit.can_extract_subtitles:
         SubtitleProcessor.try_extract_sub(file_path)
-        sub2 = SubtitleProcessor.find_subtitle_file(file_path)
+        sub2 = SubtitleProcessor.find_subtitle_file(unit)
 
     if sub2:
         SubtitleProcessor.combine_sub_ass(output_file, sub2, file_path)
+    elif unit.can_extract_subtitles:
+        logger.error(f'未找到原生字幕，跳过合并 - {file_path}')
     else:
-        if StrmProcessor.is_strm_file(file_path):
-            logger.info(f'.strm文件未找到外部字幕，仅生成弹幕文件 - {file_path}')
-        else:
-            logger.error(f'未找到原生字幕，跳过合并 - {file_path}')
+        logger.info(f'{unit.label}未找到外部字幕，仅生成弹幕文件 - {file_path}')
 
     return output_file
